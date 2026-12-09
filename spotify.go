@@ -509,7 +509,7 @@ func syncPlaylists(openBrowser bool) {
 	}
 
 	for _, playlist := range unsynced {
-		logf("syncing %s", playlist.Name)
+		step("syncing:", "%s", playlist.Name)
 		syncPlaylist(playlist, names[playlist.ID])
 	}
 	for _, playlist := range synced {
@@ -592,7 +592,7 @@ func rebuildPlaylists() {
 
 	names := playlistFileNames(selected)
 	for _, playlist := range selected {
-		logf("rebuilding %s", playlist.Name)
+		step("rebuilding:", "%s", playlist.Name)
 		syncPlaylist(playlist, names[playlist.ID])
 	}
 	say("playlists rebuilt")
@@ -667,7 +667,7 @@ func syncPlaylist(playlist Playlist, fileName string) bool {
 	if missing > 0 {
 		logf("%d track(s) could not be found for %s", missing, playlist.Name)
 	}
-	logf("finished syncing\t%s", playlist.Name)
+	step("finished:", "%s", playlist.Name)
 	return true
 }
 
@@ -675,7 +675,7 @@ func syncPlaylist(playlist Playlist, fileName string) bool {
 // nothing on disk already matches.
 func resolveTrack(track *Track) (string, bool) {
 	if path, ok := locateTrack(track); ok {
-		logf("in library:\t%s", path)
+		step("in library:", "%s", path)
 		return path, true
 	}
 	return ensureTrack(track)
@@ -713,7 +713,7 @@ func ensureTrack(playlistTrack *Track) (string, bool) {
 	cover := fetchCover(track)
 
 	title := track.Name + " - " + joinArtists(track.Artists)
-	logf("searching for:\t%s", title)
+	step("searching:", "%s", title)
 
 	video, err := searchVideo(title)
 	if err != nil {
@@ -721,27 +721,27 @@ func ensureTrack(playlistTrack *Track) (string, bool) {
 		return "", false
 	}
 
-	logf("downloading:\t%s (%v)", video.Title, video.ID)
+	step("downloading:", "%s (%s)", video.Title, video.ID)
 
 	basePath := filepath.Join(tempRoot(), songID)
 	if err := ytdlpDownload(video.ID, basePath); err != nil {
-		logf("download failed for:\t%s (%v)", title, err)
+		logf("download failed: %s (%v)", title, err)
 		return "", false
 	}
 
 	downloaded := basePath + ".mp3"
 	if !fileExists(downloaded) {
-		logf("downloaded file missing for:\t%s", title)
+		logf("downloaded file is missing: %s", title)
 		return "", false
 	}
 
 	if cover != nil {
 		if err := writeCover(downloaded, cover); err != nil {
-			logf("tagging image failed for:\t%s (%v)", title, err)
+			logf("tagging image failed: %s (%v)", title, err)
 		}
 	}
 	if err := writeTags(downloaded, track, video.ID); err != nil {
-		logf("tagging failed for:\t%s (%v)", title, err)
+		logf("tagging failed: %s (%v)", title, err)
 		os.Remove(downloaded)
 		return "", false
 	}
@@ -758,7 +758,7 @@ func ensureTrack(playlistTrack *Track) (string, bool) {
 		writeCoverFile(folder, cover)
 	}
 
-	logf("tagged:\t\t%s", target)
+	step("tagged:", "%s", target)
 	return target, true
 }
 

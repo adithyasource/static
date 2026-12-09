@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
@@ -28,6 +29,10 @@ var (
 	stderrLogger = stdlog.New(os.Stderr, "", stdlog.LstdFlags)
 
 	autoReconnect bool // set by --reconnect-if-disconnected
+
+	// the cli progress counter, cleared before anything else is printed
+	progressVisible bool
+	progressWidth   int
 )
 
 // Config is the same shape as the old python data.json.
@@ -305,20 +310,57 @@ func sendToTUI(msg string) bool {
 }
 
 func logf(format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+	msg := cleanText(fmt.Sprintf(format, args...))
 	if logger != nil {
 		logger.Print(msg)
 	}
 	if !sendToTUI(msg) {
+		clearProgress()
 		stderrLogger.Print(msg)
 	}
 }
 
 func say(format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+	msg := cleanText(fmt.Sprintf(format, args...))
 	if !sendToTUI(msg) {
+		clearProgress()
 		fmt.Println(msg)
 	}
+}
+
+// stepWidth is the column the content of a step line starts at.
+const stepWidth = 14
+
+// step logs a labelled line with the label padded to a fixed column, so that
+// consecutive steps line up instead of drifting with tab stops.
+func step(label, format string, args ...any) {
+	content := fmt.Sprintf(format, args...)
+	if len(label)+1 >= stepWidth {
+		logf("%s %s", label, content)
+		return
+	}
+	logf("%-*s %s", stepWidth, label, content)
+}
+
+// ansiEscape matches the colour codes yt-dlp and friends can leave in their
+// output.
+var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+
+// cleanText strips the control characters that captured command output carries
+// (yt-dlp draws its progress with carriage returns) before they reach the log
+// or the tui.
+func cleanText(text string) string {
+	text = ansiEscape.ReplaceAllString(text, "")
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\n', '\t':
+			return r
+		}
+		if r < 32 || r == 127 {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 func display(value string) string {
@@ -440,11 +482,16 @@ func openURL(url string) {
 }
 
 func tail(text string, lines int) string {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return ""
+	// progress bars are separated by carriage returns, treat them as lines too
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+
+	var parts []string
+	for _, line := range strings.Split(text, "\n") {
+		if line = cleanText(strings.TrimSpace(line)); line != "" {
+			parts = append(parts, line)
+		}
 	}
-	parts := strings.Split(text, "\n")
 	if len(parts) > lines {
 		parts = parts[len(parts)-lines:]
 	}
@@ -456,16 +503,32 @@ func showProgress(done, total int) {
 		tuiProgram.Send(tuiProgressMsg{done: done, total: total})
 		return
 	}
+
+	line := fmt.Sprintf("(%d)", done)
 	if total > 0 {
-		fmt.Printf("\r(%d/%d)", done, total)
-	} else {
-		fmt.Printf("\r(%d)", done)
+		line = fmt.Sprintf("(%d/%d)", done, total)
 	}
+	fmt.Printf("\r%s", line)
+	if short := progressWidth - len(line); short > 0 {
+		fmt.Print(strings.Repeat(" ", short))
+	}
+	progressVisible, progressWidth = true, len(line)
 }
 
 func progressDone() {
 	if tuiProgram != nil {
 		return
 	}
+	clearProgress()
 	fmt.Println()
+}
+
+// clearProgress erases the line the progress counter sits on, so a log line
+// never lands on top of it and leaves half a counter behind.
+func clearProgress() {
+	if tuiProgram != nil || !progressVisible {
+		return
+	}
+	fmt.Printf("\r%s\r", strings.Repeat(" ", progressWidth))
+	progressVisible, progressWidth = false, 0
 }

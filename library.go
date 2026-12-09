@@ -445,7 +445,7 @@ func matchByTitle(track *Track, files []audioFile) (string, bool) {
 		}
 	}
 	if topCount == 1 && best.base >= 50 && (best.file.track == 0 || best.file.track == track.TrackNumber) {
-		logf("matched %q by file name only", best.file.base)
+		logf("matched by file name only: %s", best.file.base)
 		return best.file.path, true
 	}
 	return "", false
