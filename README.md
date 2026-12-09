@@ -14,7 +14,32 @@
 
 <img width="1240" height="796" alt="Group 52" src="https://github.com/user-attachments/assets/ac2c9b3c-2f1f-4a12-a3ef-17a09567b12c" />
 
-effortlessly and accurately syncs up all your spotify playlists into a folder on your computer so that you can have an offline copy at all times. i made this so that i can sync that folder up my phone using syncthing and have free access to all my spotify songs on the [foobar2000](https://www.foobar2000.org/) app, neatly separated by playlist folders.
+effortlessly and accurately syncs up all your spotify playlists into a music library on your computer so that you can have an offline copy at all times. songs are filed once, by album, and every playlist is just an `m3u8` pointing into that library, so the same track is never downloaded twice and the whole thing stays playable from [foobar2000](https://www.foobar2000.org/) (and plex, jellyfin, navidrome or whatever else scans a music folder).
+
+already own the album? drop the tagged flac in the right folder, run `static sync`, and the playlists point at your copy instead of downloading it from youtube again.
+
+## library layout
+
+```
+~/Music/spotify/
+├── Library/
+│   └── Pink Floyd/
+│       └── 1973 - The Dark Side of the Moon/
+│           ├── 01 - Speak to Me.flac
+│           ├── 02 - Breathe.flac
+│           └── cover.jpg
+├── Playlists/
+│   └── chill.m3u8
+└── .static/tmp/
+```
+
+- `Library/<album artist>/<year> - <album>/` is the only folder a media server needs to scan.
+- `Playlists/<name>.m3u8` is rewritten on every sync and holds relative paths into the library.
+- a track is found by deriving its album folder from its own metadata and matching the files in that one folder — no index, no database. tags (`isrc`, `STATIC_SPOTIFY_ID`, duration) settle anything the file names can't.
+- folders you renamed by hand still resolve: a wrong or missing year, different case, or extra decorations on the album name are fine, and so are scene style file names like `01-yeat-lil_krazy-5b1608f7.flac`, with or without tags. static never renames or moves your files.
+- a sync only ever deletes stale playlist files. library files are yours, static does not touch them.
+- `./static scan` walks the library and reports what it can identify, which is the thing to run after dropping albums in by hand.
+- replaced a downloaded album with your own rip? the next `sync` re-points playlists at the new files as soon as it sees the old paths are gone, or run `./static rebuild-playlists` to do it right away. static never deletes, renames or re-tags files it did not just download, so your tags and `cover.jpg` are left alone.
 
 > currently only tested on macOS
 
@@ -28,7 +53,7 @@ install it using brew
 
 or you can use it manually
 - clone the repository with ```git clone https://github.com/adithyasource/static/```
-- install [go](https://go.dev/dl/), [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) and ffmpeg
+- install [go](https://go.dev/dl/), [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) and ffmpeg (static needs `ffprobe` to read the tags of albums it did not download)
 - build the program using ```go build -o static .```
 - run it using ```./static```
 
@@ -47,6 +72,8 @@ you can skip the menu and run the commands directly
 ./static help
 ./static sync
 ./static sync --reconnect-if-disconnected --auto-open-browser-link
+./static scan
+./static rebuild-playlists
 ./static playlists --list
 ./static playlists 1 3 4
 ./static folder ~/Music/spotify

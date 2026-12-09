@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const version = "v1.1.4"
+const version = "v1.2.0"
 
 const banner = "static " + version + "\n"
 
@@ -88,6 +88,12 @@ func runCLI(args []string) {
 	case "reset-snapshots", "reset":
 		resetSnapshotIDs()
 
+	case "scan":
+		scanLibrary()
+
+	case "rebuild", "rebuild-playlists":
+		rebuildPlaylists()
+
 	case "playlists":
 		fs := flag.NewFlagSet("playlists", flag.ExitOnError)
 		listOnly := fs.Bool("list", false, "only list the playlists, don't change the selection")
@@ -135,6 +141,8 @@ usage:
   static                          open the interactive menu
   static help                     show this help
   static sync [flags]             sync all selected playlists
+  static scan                     report what the library holds
+  static rebuild-playlists        re-point every playlist at the library
   static reset-snapshots          force every playlist to sync again
   static playlists [flags] [n...] choose playlists (numbers from the list)
   static folder [path]            show or set the sync folder
@@ -155,6 +163,8 @@ flags:
 examples:
   static sync
   static sync --reconnect-if-disconnected --auto-open-browser-link
+  static scan
+  static rebuild-playlists
   static playlists --list
   static playlists 1 3 4
   static folder ~/Music/spotify
@@ -256,7 +266,7 @@ func resetSnapshotIDs() {
 		}
 	}
 	saveConfig()
-	say("snapshot ids reset, the next sync will download every playlist again")
+	say("snapshot ids reset, the next sync will check every playlist again")
 }
 
 // --- small helpers ----------------------------------------------------------

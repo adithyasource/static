@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -26,10 +25,7 @@ const (
 	spotifyScope = "user-read-private user-read-email playlist-read-private"
 )
 
-var (
-	httpClient     = &http.Client{Timeout: 60 * time.Second}
-	numberedPrefix = regexp.MustCompile(`^\d{3}\. `)
-)
+var httpClient = &http.Client{Timeout: 60 * time.Second}
 
 // --- spotify api types ------------------------------------------------------
 
@@ -42,10 +38,13 @@ type Image struct {
 }
 
 type Album struct {
+	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	Artists     []Artist `json:"artists"`
 	Images      []Image  `json:"images"`
 	ReleaseDate string   `json:"release_date"`
+	AlbumType   string   `json:"album_type"`
+	TotalTracks int      `json:"total_tracks"`
 }
 
 type Track struct {
@@ -56,6 +55,10 @@ type Track struct {
 	Explicit    bool     `json:"explicit"`
 	DiscNumber  int      `json:"disc_number"`
 	TrackNumber int      `json:"track_number"`
+	DurationMs  int      `json:"duration_ms"`
+	ExternalIDs struct {
+		ISRC string `json:"isrc"`
+	} `json:"external_ids"`
 }
 
 type TrackTotal struct {
@@ -467,10 +470,26 @@ func syncPlaylists(openBrowser bool) {
 		say("yt-dlp was not found in your PATH, install it first (https://github.com/yt-dlp/yt-dlp)")
 		return
 	}
+	// yt-dlp needs ffmpeg for the mp3 conversion, and static needs ffprobe to
+	// read the tags of albums it did not download itself
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		say("ffprobe was not found in your PATH, install ffmpeg first")
+		return
+	}
 
 	syncFolder := expandHome(cfg.SyncFolder)
 	if err := os.MkdirAll(syncFolder, 0o755); err != nil {
 		say("could not create the sync folder: %v", err)
+		return
+	}
+	if err := ensureLayout(); err != nil {
+		say("could not prepare the sync folder: %v", err)
+		return
+	}
+	// leftovers of an interrupted download never belong in the library
+	os.RemoveAll(tempRoot())
+	if err := os.MkdirAll(tempRoot(), 0o755); err != nil {
+		say("could not prepare the sync folder: %v", err)
 		return
 	}
 
@@ -480,34 +499,47 @@ func syncPlaylists(openBrowser bool) {
 		return
 	}
 
-	finalPlaylists := map[string]bool{}
+	all := append(append([]Playlist{}, unsynced...), synced...)
+	names := playlistFileNames(all)
+
+	// every selected playlist keeps its file, even if its sync fails
+	kept := map[string]bool{}
+	for _, playlist := range all {
+		kept[names[playlist.ID]] = true
+	}
 
 	for _, playlist := range unsynced {
-		logf("downloading %s", playlist.Name)
-		downloadPlaylist(playlist)
-		finalPlaylists[playlist.Name] = true
+		logf("syncing %s", playlist.Name)
+		syncPlaylist(playlist, names[playlist.ID])
 	}
 	for _, playlist := range synced {
-		finalPlaylists[playlist.Name] = true
+		name := names[playlist.ID]
+		missing, total := playlistHealth(name)
+		switch {
+		case total == 0:
+			// the playlist file was deleted, rebuild it from the library
+			syncPlaylist(playlist, name)
+		case missing > 0 && missing < total:
+			// files were replaced by hand (a flac album instead of the
+			// downloaded mp3s), so point the playlist at what is there now
+			logf("%s points at %d missing file(s), rebuilding it", playlist.Name, missing)
+			syncPlaylist(playlist, name)
+		}
 	}
 
-	entries, err := os.ReadDir(syncFolder)
+	// only playlist files are stale, library files are never deleted by a sync
+	entries, err := os.ReadDir(playlistsRoot())
 	if err != nil {
-		say("could not read the sync folder: %v", err)
+		say("could not read the playlists folder: %v", err)
 		return
 	}
 	for _, entry := range entries {
-		if finalPlaylists[entry.Name()] {
+		name := entry.Name()
+		if entry.IsDir() || kept[name] || isJunkFile(name) {
 			continue
 		}
-		path := filepath.Join(syncFolder, entry.Name())
-		var err error
-		if entry.IsDir() {
-			err = os.RemoveAll(path)
-		} else {
-			err = os.Remove(path)
-		}
-		if err != nil {
+		path := filepath.Join(playlistsRoot(), name)
+		if err := os.Remove(path); err != nil {
 			logf("could not remove %s: %v", path, err)
 		}
 	}
@@ -515,39 +547,64 @@ func syncPlaylists(openBrowser bool) {
 	say("sync complete")
 }
 
-func downloadPlaylist(playlist Playlist) {
-	folder := filepath.Join(expandHome(cfg.SyncFolder), playlist.Name)
-	if err := os.MkdirAll(folder, 0o755); err != nil {
-		say("could not create %s: %v", folder, err)
+// rebuildPlaylists re-derives every selected playlist from the library,
+// whether or not the playlist changed on spotify. This is what to run after
+// replacing downloaded files with your own.
+func rebuildPlaylists() {
+	if cfg.SyncFolder == "" {
+		say("choose a sync folder first")
+		return
+	}
+	if len(cfg.SelectedPlaylists) == 0 {
+		say("choose some playlists to sync first")
+		return
+	}
+	if err := ensureLayout(); err != nil {
+		say("could not prepare the sync folder: %v", err)
 		return
 	}
 
-	// remember which spotify songs we already have, drop broken files
-	downloaded := map[string]bool{}
-	entries, _ := os.ReadDir(folder)
-	for _, entry := range entries {
-		name := entry.Name()
-		if isJunkFile(name) {
-			continue
-		}
-		path := filepath.Join(folder, name)
-		id, err := readSpotifyID(path)
-		if err != nil {
-			logf("invalid audio file %s: %v", path, err)
-			if err := os.Remove(path); err != nil {
-				logf("could not delete %s: %v", path, err)
+	var selected []Playlist
+	for _, entry := range cfg.SelectedPlaylists {
+		for id, meta := range entry {
+			var playlist Playlist
+			status, err := spotifyGet("/playlists/"+id, &playlist)
+			if status == http.StatusUnauthorized {
+				if maybeReconnect(false) {
+					status, err = spotifyGet("/playlists/"+id, &playlist)
+				}
 			}
-			continue
+			if err != nil {
+				logf("could not load playlist %s: %v", id, err)
+				continue
+			}
+			if playlist.Name == "" {
+				playlist.Name = meta.Name
+			}
+			selected = append(selected, playlist)
 		}
-		downloaded[id] = true
 	}
 
-	say("spotify/%s/%s -> %s", cfg.UserName, playlist.Name, folder)
-	say("")
-	say("downloading and tagging files")
-	say("")
+	if len(selected) == 0 {
+		say("no playlist could be loaded")
+		return
+	}
 
-	var order []string
+	names := playlistFileNames(selected)
+	for _, playlist := range selected {
+		logf("rebuilding %s", playlist.Name)
+		syncPlaylist(playlist, names[playlist.ID])
+	}
+	say("playlists rebuilt")
+}
+
+// syncPlaylist resolves every track into the library and rewrites the playlist
+// file from whatever it found there. It returns false when the playlist could
+// not be read completely, so the snapshot is not marked as synced.
+func syncPlaylist(playlist Playlist, fileName string) bool {
+	var entries []m3u8Entry
+	missing := 0
+
 	next := "/playlists/" + playlist.ID + "/items?limit=50"
 	done := 0
 	loadFailed := false
@@ -568,10 +625,15 @@ func downloadPlaylist(playlist Playlist) {
 				continue
 			}
 
-			order = append(order, track.ID)
-			if !downloaded[track.ID] {
-				downloadSong(track.ID, folder)
-				downloaded[track.ID] = true
+			path, ok := resolveTrack(track)
+			if !ok {
+				missing++
+			} else {
+				entries = append(entries, m3u8Entry{
+					path:     path,
+					duration: track.DurationMs / 1000,
+					label:    joinArtists(track.Artists) + " - " + track.Name,
+				})
 			}
 			done++
 			showProgress(done, playlist.Total())
@@ -583,45 +645,12 @@ func downloadPlaylist(playlist Playlist) {
 
 	if loadFailed {
 		say("could not load the whole playlist, stopping here (it will be retried next sync)")
-		return
+		return false
 	}
 
-	say("spotify/%s/%s -> %s", cfg.UserName, playlist.Name, folder)
-	say("")
-	say("organizing files")
-	say("")
-
-	position := map[string]int{}
-	for i, id := range order {
-		if _, ok := position[id]; !ok {
-			position[id] = i + 1
-		}
-	}
-
-	entries, _ = os.ReadDir(folder)
-	for _, entry := range entries {
-		name := entry.Name()
-		if isJunkFile(name) {
-			continue
-		}
-		path := filepath.Join(folder, name)
-		id, err := readSpotifyID(path)
-		if err != nil {
-			continue
-		}
-		number, ok := position[id]
-		if !ok {
-			continue
-		}
-
-		newName := numberedPrefix.ReplaceAllString(name, "")
-		target := filepath.Join(folder, fmt.Sprintf("%03d. %s", number, newName))
-		if target == path {
-			continue
-		}
-		if err := os.Rename(path, target); err != nil {
-			logf("could not rename:\t%s (%v)", path, err)
-		}
+	if err := writePlaylistFile(playlist, fileName, entries); err != nil {
+		logf("could not write playlist %s: %v", playlist.Name, err)
+		return false
 	}
 
 	// only mark the playlist as synced after everything is done
@@ -635,21 +664,53 @@ func downloadPlaylist(playlist Playlist) {
 	}
 	saveConfig()
 
+	if missing > 0 {
+		logf("%d track(s) could not be found for %s", missing, playlist.Name)
+	}
 	logf("finished syncing\t%s", playlist.Name)
+	return true
+}
+
+// resolveTrack returns the library path of a track, downloading it only when
+// nothing on disk already matches.
+func resolveTrack(track *Track) (string, bool) {
+	if path, ok := locateTrack(track); ok {
+		logf("in library:\t%s", path)
+		return path, true
+	}
+	return ensureTrack(track)
 }
 
 // --- songs and tagging ------------------------------------------------------
 
-func downloadSong(songID, folder string) {
-	var track Track
-	status, err := spotifyGet("/tracks/"+songID, &track)
+func ensureTrack(playlistTrack *Track) (string, bool) {
+	songID := playlistTrack.ID
+
+	// the playlist page gives us enough to find the track on disk, but the
+	// isrc and cover only come with the full track
+	var full Track
+	status, err := spotifyGet("/tracks/"+songID, &full)
 	if err != nil {
 		if status == http.StatusBadRequest {
-			return // local or unavailable track
+			return "", false // local or unavailable track
 		}
 		logf("could not load track %s: %v", songID, err)
-		return
+		return "", false
 	}
+	track := &full
+
+	// download into the folder the album already lives in, even when it was
+	// renamed by hand, so an album never ends up split in two
+	folder, ok := resolveAlbumFolder(track)
+	if !ok {
+		folder = albumFolder(track)
+	}
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		logf("could not create %s: %v", folder, err)
+		return "", false
+	}
+
+	cover := fetchCover(track)
 
 	title := track.Name + " - " + joinArtists(track.Artists)
 	logf("searching for:\t%s", title)
@@ -657,38 +718,92 @@ func downloadSong(songID, folder string) {
 	video, err := searchVideo(title)
 	if err != nil {
 		logf("no youtube result for %s: %v", title, err)
-		return
+		return "", false
 	}
 
 	logf("downloading:\t%s (%v)", video.Title, video.ID)
 
-	basePath := filepath.Join(folder, sanitizeFilename(title))
+	basePath := filepath.Join(tempRoot(), songID)
 	if err := ytdlpDownload(video.ID, basePath); err != nil {
 		logf("download failed for:\t%s (%v)", title, err)
-		return
+		return "", false
 	}
 
-	mp3Path := basePath + ".mp3"
-	if !fileExists(mp3Path) {
+	downloaded := basePath + ".mp3"
+	if !fileExists(downloaded) {
 		logf("downloaded file missing for:\t%s", title)
-		return
+		return "", false
 	}
 
-	if len(track.Album.Images) > 0 {
-		cover, err := fetchBytes(track.Album.Images[0].URL)
-		if err != nil {
-			logf("could not fetch cover for:\t%s (%v)", title, err)
-		} else if err := writeCover(mp3Path, cover); err != nil {
+	if cover != nil {
+		if err := writeCover(downloaded, cover); err != nil {
 			logf("tagging image failed for:\t%s (%v)", title, err)
 		}
 	}
-
-	if err := writeTags(mp3Path, track, songID, video.ID); err != nil {
+	if err := writeTags(downloaded, track, video.ID); err != nil {
 		logf("tagging failed for:\t%s (%v)", title, err)
-		return
+		os.Remove(downloaded)
+		return "", false
 	}
 
-	logf("tagged:\t\t%s", mp3Path)
+	// only a complete, tagged file is moved into the library
+	target := filepath.Join(folder, trackFileName(track)+".mp3")
+	if err := os.Rename(downloaded, target); err != nil {
+		logf("could not move %s into the library: %v", downloaded, err)
+		os.Remove(downloaded)
+		return "", false
+	}
+
+	if cover != nil {
+		writeCoverFile(folder, cover)
+	}
+
+	logf("tagged:\t\t%s", target)
+	return target, true
+}
+
+// fetchCover downloads the album art, preferring the largest image spotify has.
+func fetchCover(track *Track) []byte {
+	if len(track.Album.Images) == 0 {
+		return nil
+	}
+	cover, err := fetchBytes(track.Album.Images[0].URL)
+	if err != nil {
+		logf("could not fetch cover for %s: %v", track.Name, err)
+		return nil
+	}
+	return cover
+}
+
+// writeCoverFile keeps one cover per album folder, leaving an existing one
+// alone: a rip usually has better art than spotify's jpeg.
+func writeCoverFile(folder string, cover []byte) {
+	if hasCover(folder) {
+		return
+	}
+	path := filepath.Join(folder, coverFileName)
+	if err := os.WriteFile(path, cover, 0o644); err != nil {
+		logf("could not write %s: %v", path, err)
+	}
+}
+
+// hasCover reports whether the folder already carries album art in any form,
+// scene releases ship it as "00-artist-album-year.jpg".
+func hasCover(folder string) bool {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(entry.Name())) {
+		case ".jpg", ".jpeg", ".png", ".webp":
+			return true
+		}
+	}
+	return false
 }
 
 func writeCover(mp3Path string, cover []byte) error {
@@ -711,7 +826,7 @@ func writeCover(mp3Path string, cover []byte) error {
 	return tag.Save()
 }
 
-func writeTags(mp3Path string, track Track, spotifyID, youtubeID string) error {
+func writeTags(mp3Path string, track *Track, youtubeID string) error {
 	tag, err := id3v2.Open(mp3Path, id3v2.Options{Parse: true})
 	if err != nil {
 		return err
@@ -734,7 +849,7 @@ func writeTags(mp3Path string, track Track, spotifyID, youtubeID string) error {
 		})
 	}
 
-	addUserText("STATIC_SPOTIFY_ID", spotifyID)
+	addUserText("STATIC_SPOTIFY_ID", track.ID)
 	addUserText("STATIC_YOUTUBE_ID", youtubeID)
 	advisory := "0"
 	if track.Explicit {
@@ -749,6 +864,7 @@ func writeTags(mp3Path string, track Track, spotifyID, youtubeID string) error {
 	addText("TRCK", strconv.Itoa(track.TrackNumber))
 	addText("TDRC", track.Album.ReleaseDate)
 	addText("TALB", track.Album.Name)
+	addText("TSRC", track.ExternalIDs.ISRC)
 
 	return tag.Save()
 }

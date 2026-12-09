@@ -40,6 +40,8 @@ type menuAction int
 
 const (
 	actSync menuAction = iota
+	actScan
+	actRebuild
 	actReset
 	actPlaylists
 	actFolder
@@ -289,6 +291,18 @@ func (m tuiModel) activateMenu() (tea.Model, tea.Cmd) {
 			return nil
 		})
 
+	case actScan:
+		return m.startRun("scanning library", func() error {
+			scanLibrary()
+			return nil
+		})
+
+	case actRebuild:
+		return m.startRun("rebuilding playlists", func() error {
+			rebuildPlaylists()
+			return nil
+		})
+
 	case actPlaylists:
 		model, cmd := m.startRun("loading playlists", nil)
 		return model, tea.Batch(cmd, func() tea.Msg { return loadPlaylists() })
@@ -296,7 +310,7 @@ func (m tuiModel) activateMenu() (tea.Model, tea.Cmd) {
 	case actFolder:
 		m.inputKind = inputFolder
 		m.inputTitle = "sync folder"
-		m.inputHint = "where your playlist folders are stored"
+		m.inputHint = "static writes Library/ and Playlists/ inside this folder"
 		m.inputErr = ""
 		m.input.EchoMode = textinput.EchoNormal
 		m.input.SetValue(cfg.SyncFolder)
@@ -358,7 +372,7 @@ func (m tuiModel) submitInput() (tea.Model, tea.Cmd) {
 			if len(entries) > 0 {
 				m.pendingFolder = path
 				m.confirmTitle = "use this folder anyway?"
-				m.confirmBody = path + "\n\nit is not empty, and static manages everything inside the sync folder."
+				m.confirmBody = path + "\n\nit is not empty, and static writes Library/ and Playlists/ inside it."
 				m.screen = screenConfirm
 				return m, nil
 			}
@@ -549,7 +563,11 @@ func buildMenuItems() []list.Item {
 				menuEntry{"reset snapshot ids (force sync)", actReset},
 			)
 		}
-		items = append(items, menuEntry{"choose playlists to sync", actPlaylists})
+		items = append(items,
+			menuEntry{"choose playlists to sync", actPlaylists},
+			menuEntry{"scan library", actScan},
+			menuEntry{"rebuild playlists", actRebuild},
+		)
 	}
 
 	items = append(items,
