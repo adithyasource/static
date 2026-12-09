@@ -12,6 +12,7 @@ package main
 // tagged album into the right place is enough for static to pick it up.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -642,6 +643,15 @@ func explainTrack(track *Track, out *strings.Builder) {
 	}
 }
 
+// fromSyncRoot shortens a path inside the sync folder for display.
+func fromSyncRoot(path string) string {
+	relative, err := filepath.Rel(syncRoot(), path)
+	if err != nil {
+		return filepath.ToSlash(path)
+	}
+	return filepath.ToSlash(relative)
+}
+
 // fromLibraryRoot shortens a path for display.
 func fromLibraryRoot(path string) string {
 	relative, err := filepath.Rel(libraryRoot(), path)
@@ -788,6 +798,36 @@ func writePlaylistFile(playlist Playlist, fileName string, entries []m3u8Entry) 
 		return err
 	}
 	return os.Rename(temporary, target)
+}
+
+// playlistCoverName is the sidecar image navidrome (and most players) pick up
+// next to a playlist file: same base name, next to the m3u8.
+func playlistCoverName(fileName string) string {
+	return strings.TrimSuffix(fileName, ".m3u8") + ".jpg"
+}
+
+// writePlaylistCover stores spotify's playlist artwork beside the playlist file.
+// The image is only rewritten when it actually changed, so navidrome's artwork
+// cache is not busted for nothing.
+func writePlaylistCover(playlist Playlist, fileName string) {
+	if len(playlist.Images) == 0 || playlist.Images[0].URL == "" {
+		return
+	}
+	cover, err := fetchBytes(playlist.Images[0].URL)
+	if err != nil {
+		logf("could not fetch cover for %s: %v", playlist.Name, err)
+		return
+	}
+
+	path := filepath.Join(playlistsRoot(), playlistCoverName(fileName))
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, cover) {
+		return
+	}
+	if err := os.WriteFile(path, cover, 0o644); err != nil {
+		logf("could not write %s: %v", path, err)
+		return
+	}
+	step("cover:", "%s", fromSyncRoot(path))
 }
 
 // playlistHealth reports how many of the paths a playlist file points at no

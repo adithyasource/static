@@ -69,6 +69,7 @@ type Playlist struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
 	SnapshotID string     `json:"snapshot_id"`
+	Images     []Image    `json:"images"`
 	Items      TrackTotal `json:"items"`
 	Tracks     TrackTotal `json:"tracks"`
 }
@@ -502,10 +503,12 @@ func syncPlaylists(openBrowser bool) {
 	all := append(append([]Playlist{}, unsynced...), synced...)
 	names := playlistFileNames(all)
 
-	// every selected playlist keeps its file, even if its sync fails
+	// every selected playlist keeps its file and its cover, even if its sync
+	// fails
 	kept := map[string]bool{}
 	for _, playlist := range all {
 		kept[names[playlist.ID]] = true
+		kept[playlistCoverName(names[playlist.ID])] = true
 	}
 
 	for _, playlist := range unsynced {
@@ -514,6 +517,10 @@ func syncPlaylists(openBrowser bool) {
 	}
 	for _, playlist := range synced {
 		name := names[playlist.ID]
+		// pick up covers for playlists that were synced before static wrote any
+		if !fileExists(filepath.Join(playlistsRoot(), playlistCoverName(name))) {
+			writePlaylistCover(playlist, name)
+		}
 		missing, total := playlistHealth(name)
 		switch {
 		case total == 0:
@@ -535,7 +542,7 @@ func syncPlaylists(openBrowser bool) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || kept[name] || isJunkFile(name) {
+		if entry.IsDir() || kept[name] || name == ".DS_Store" {
 			continue
 		}
 		path := filepath.Join(playlistsRoot(), name)
@@ -652,6 +659,7 @@ func syncPlaylist(playlist Playlist, fileName string) bool {
 		logf("could not write playlist %s: %v", playlist.Name, err)
 		return false
 	}
+	writePlaylistCover(playlist, fileName)
 
 	// only mark the playlist as synced after everything is done
 	cfg = loadConfig()

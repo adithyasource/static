@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -561,5 +564,66 @@ func TestLocateTrackKeepsOriginalOverRemix(t *testing.T) {
 	got, ok := locateTrack(track)
 	if !ok || got != original {
 		t.Fatalf("locateTrack() = %q, %v; want the original %q", got, ok, original)
+	}
+}
+
+func TestPlaylistCoverName(t *testing.T) {
+	if got, want := playlistCoverName("chill evening.m3u8"), "chill evening.jpg"; got != want {
+		t.Fatalf("playlistCoverName() = %q, want %q", got, want)
+	}
+}
+
+func TestWritePlaylistCover(t *testing.T) {
+	root := withSyncFolder(t)
+	if err := ensureLayout(); err != nil {
+		t.Fatal(err)
+	}
+
+	coverA := []byte("cover-a")
+	coverB := []byte("cover-b")
+	current := coverA
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(current) //nolint:errcheck
+	}))
+	defer server.Close()
+
+	playlist := Playlist{
+		ID:     "id",
+		Name:   "chill",
+		Images: []Image{{URL: server.URL + "/cover.jpg"}},
+	}
+	if err := writePlaylistFile(playlist, "chill.m3u8", nil); err != nil {
+		t.Fatal(err)
+	}
+	writePlaylistCover(playlist, "chill.m3u8")
+
+	path := filepath.Join(root, "Playlists", "chill.jpg")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("no cover written: %v", err)
+	}
+	if data, _ := os.ReadFile(path); !bytes.Equal(data, coverA) {
+		t.Fatalf("cover = %q, want %q", data, coverA)
+	}
+
+	// an unchanged cover is not rewritten: navidrome busts its artwork cache on
+	// the file's mtime, so touching it for nothing would be visible
+	writePlaylistCover(playlist, "chill.m3u8")
+	if again, err := os.Stat(path); err != nil || !again.ModTime().Equal(info.ModTime()) {
+		t.Fatalf("unchanged cover was rewritten")
+	}
+
+	// a new cover replaces the old one
+	current = coverB
+	writePlaylistCover(playlist, "chill.m3u8")
+	if data, _ := os.ReadFile(path); !bytes.Equal(data, coverB) {
+		t.Fatalf("cover = %q, want %q", data, coverB)
+	}
+
+	// a playlist without artwork leaves the folder alone
+	writePlaylistCover(Playlist{ID: "x", Name: "noart"}, "noart.m3u8")
+	if _, err := os.Stat(filepath.Join(root, "Playlists", "noart.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("wrote a cover for a playlist without artwork")
 	}
 }
