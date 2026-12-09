@@ -36,7 +36,7 @@ already own the album? drop the tagged flac in the right folder, run `static syn
 
 - `Library/<album artist>/<year> - <album>/` is the only folder a media server needs to scan.
 - `Playlists/<name>.m3u8` is rewritten on every sync and holds relative paths into the library.
-- `Playlists/<name>.jpg` is spotify's playlist artwork, written beside the playlist file, which is where navidrome (and most players) look for it. it is only rewritten when the artwork actually changed.
+- `Playlists/<name>.jpg` is spotify's playlist artwork, written beside the playlist file, which is where navidrome (and most players) look for it. it is re-fetched on every sync, because artwork changes without any track changing, and only rewritten when the bytes actually differ.
 - a track is found by deriving its album folder from its own metadata and matching the files in that one folder — no index, no database. tags (`isrc`, `STATIC_SPOTIFY_ID`, duration) settle anything the file names can't.
 - every folder that could be the album is searched, so a reissue sitting next to a partial download (`2026 - USB` and `2026 - USB (2026 Reissue)`) is found, and the lossless copy wins over the mp3 static downloaded.
 - folders you renamed by hand still resolve: a wrong or missing year, different case, or extra decorations on the album name are fine, and so are file names that spell out every artist (`01. Fred again.. & Jamie T - Lights Burn Dimmer.flac`), with or without tags. static never renames or moves your files.

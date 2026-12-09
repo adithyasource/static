@@ -517,10 +517,10 @@ func syncPlaylists(openBrowser bool) {
 	}
 	for _, playlist := range synced {
 		name := names[playlist.ID]
-		// pick up covers for playlists that were synced before static wrote any
-		if !fileExists(filepath.Join(playlistsRoot(), playlistCoverName(name))) {
-			writePlaylistCover(playlist, name)
-		}
+		// the artwork can change without a single track changing, so it is
+		// refreshed on every sync; the file is only rewritten when it differs
+		writePlaylistCover(playlist, name)
+
 		missing, total := playlistHealth(name)
 		switch {
 		case total == 0:
