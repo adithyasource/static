@@ -454,3 +454,112 @@ func TestAlbumFolderToleratesDecorationAndVolumeNumbers(t *testing.T) {
 		t.Fatalf("resolveAlbumFolder() = %q, %v; want %q", got, ok, want)
 	}
 }
+
+func TestLocateTrackPrefersFlacFromSiblingFolder(t *testing.T) {
+	withSyncFolder(t)
+	track := testTrack()
+
+	// static's own download, exact album name
+	canonical := albumFolder(track)
+	if err := os.MkdirAll(canonical, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(canonical, "02 - Breathe.mp3"), []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// the user's reissue, filed next to it under a longer name and with the
+	// artist list spelled out in every file name
+	sibling := filepath.Join(filepath.Dir(canonical), "1973 - The Dark Side of the Moon (Reissue)")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	flac := filepath.Join(sibling, "02. Pink Floyd, David Gilmour & Nick Mason - Breathe.flac")
+	if err := os.WriteFile(flac, []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if folders := candidateAlbumFolders(track); len(folders) != 2 {
+		t.Fatalf("candidateAlbumFolders() = %d folders, want 2", len(folders))
+	}
+
+	got, ok := locateTrack(track)
+	if !ok || got != flac {
+		t.Fatalf("locateTrack() = %q, %v; want the flac %q", got, ok, flac)
+	}
+}
+
+func TestExplainTrackShowsFoldersAndCandidates(t *testing.T) {
+	withSyncFolder(t)
+	track := testTrack()
+
+	canonical := albumFolder(track)
+	if err := os.MkdirAll(canonical, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(canonical, "02 - Breathe.mp3"), []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(filepath.Dir(canonical), "1973 - The Dark Side of the Moon (Reissue)")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "02. Pink Floyd - Breathe.flac"), []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out strings.Builder
+	explainTrack(track, &out)
+	report := out.String()
+
+	for _, want := range []string{
+		"1973 - The Dark Side of the Moon (1 file, canonical)",
+		"1973 - The Dark Side of the Moon (Reissue)",
+		"-> Pink Floyd/1973 - The Dark Side of the Moon (Reissue)/02. Pink Floyd - Breathe.flac",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("report does not contain %q:\n%s", want, report)
+		}
+	}
+}
+
+func TestParseSpotifyRef(t *testing.T) {
+	cases := []struct{ ref, kind, id string }{
+		{"https://open.spotify.com/album/0JGOiO34nwfUdDrD612dOp?si=abc123", "album", "0JGOiO34nwfUdDrD612dOp"},
+		{"https://open.spotify.com/intl-de/track/4uLU6hMCjMI75M1A2tKUQC", "track", "4uLU6hMCjMI75M1A2tKUQC"},
+		{"https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "playlist", "37i9dQZF1DXcBWIGoYBM5M"},
+		{"spotify:album:0JGOiO34nwfUdDrD612dOp", "album", "0JGOiO34nwfUdDrD612dOp"},
+		{"4uLU6hMCjMI75M1A2tKUQC", "track", "4uLU6hMCjMI75M1A2tKUQC"},
+		{"https://example.com/album/whatever", "", ""},
+	}
+	for _, c := range cases {
+		kind, id := parseSpotifyRef(c.ref)
+		if kind != c.kind || id != c.id {
+			t.Errorf("parseSpotifyRef(%q) = %q, %q; want %q, %q", c.ref, kind, id, c.kind, c.id)
+		}
+	}
+}
+
+func TestLocateTrackKeepsOriginalOverRemix(t *testing.T) {
+	withSyncFolder(t)
+	track := testTrack()
+	track.Name = "solo"
+	track.TrackNumber = 4
+
+	folder := albumFolder(track)
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := filepath.Join(folder, "04. Fred again.. & BLANCO - solo.flac")
+	remix := filepath.Join(folder, "31. solo (KETTAMA remix).flac")
+	for _, path := range []string{original, remix} {
+		if err := os.WriteFile(path, []byte("audio"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, ok := locateTrack(track)
+	if !ok || got != original {
+		t.Fatalf("locateTrack() = %q, %v; want the original %q", got, ok, original)
+	}
+}

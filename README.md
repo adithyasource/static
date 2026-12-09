@@ -36,7 +36,9 @@ already own the album? drop the tagged flac in the right folder, run `static syn
 - `Library/<album artist>/<year> - <album>/` is the only folder a media server needs to scan.
 - `Playlists/<name>.m3u8` is rewritten on every sync and holds relative paths into the library.
 - a track is found by deriving its album folder from its own metadata and matching the files in that one folder — no index, no database. tags (`isrc`, `STATIC_SPOTIFY_ID`, duration) settle anything the file names can't.
-- folders you renamed by hand still resolve: a wrong or missing year, different case, or extra decorations on the album name are fine, and so are scene style file names like `01-yeat-lil_krazy-5b1608f7.flac`, with or without tags. static never renames or moves your files.
+- every folder that could be the album is searched, so a reissue sitting next to a partial download (`2026 - USB` and `2026 - USB (2026 Reissue)`) is found, and the lossless copy wins over the mp3 static downloaded.
+- folders you renamed by hand still resolve: a wrong or missing year, different case, or extra decorations on the album name are fine, and so are file names that spell out every artist (`01. Fred again.. & Jamie T - Lights Burn Dimmer.flac`), with or without tags. static never renames or moves your files.
+- `./static explain <spotify link>` prints exactly what was considered for each track, which is the thing to run when it picks something you didn't expect.
 - a sync only ever deletes stale playlist files. library files are yours, static does not touch them.
 - `./static scan` walks the library and reports what it can identify, which is the thing to run after dropping albums in by hand.
 - replaced a downloaded album with your own rip? the next `sync` re-points playlists at the new files as soon as it sees the old paths are gone, or run `./static rebuild-playlists` to do it right away. static never deletes, renames or re-tags files it did not just download, so your tags and `cover.jpg` are left alone.
@@ -73,6 +75,7 @@ you can skip the menu and run the commands directly
 ./static sync
 ./static sync --reconnect-if-disconnected --auto-open-browser-link
 ./static scan
+./static explain https://open.spotify.com/album/0JGOiO34nwfUdDrD612dOp
 ./static rebuild-playlists
 ./static playlists --list
 ./static playlists 1 3 4

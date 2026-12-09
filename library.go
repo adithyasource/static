@@ -130,53 +130,62 @@ func resolveArtistFolder(track *Track) (string, bool) {
 	return "", false
 }
 
-// resolveAlbumFolder finds a track's album folder, tolerating the renaming
-// people do by hand: a wrong or missing year, extra decorations on the album
-// name. The folder it returns is used as is, static does not rename it.
-func resolveAlbumFolder(track *Track) (string, bool) {
+// candidateAlbumFolders returns every folder that could hold the track's
+// album, the canonical one first. Albums get renamed, reissued and split across
+// folders by hand, so more than one folder can be plausible: static searches all
+// of them and never renames any.
+func candidateAlbumFolders(track *Track) []string {
+	var folders []string
+	seen := map[string]bool{}
+	add := func(path string) {
+		key := strings.ToLower(path)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		folders = append(folders, path)
+	}
+
 	exact := albumFolder(track)
 	if isDir(exact) {
-		return exact, true
+		add(exact)
 	}
 
 	artistFolder, ok := resolveArtistFolder(track)
 	if !ok {
-		return "", false
+		return folders
 	}
 	entries, err := os.ReadDir(artistFolder)
 	if err != nil {
-		return "", false
+		return folders
 	}
 
 	want := normalizeText(albumName(track))
 	wantCore := coreTitle(albumName(track))
-
-	best, bestScore := "", 0
 	for _, entry := range entries {
 		if !entry.IsDir() || isJunkFile(entry.Name()) {
 			continue
 		}
 		name := stripYearPrefix(entry.Name())
 		got := normalizeText(name)
-
-		score := 0
-		switch {
-		case got == want:
-			score = 100
-		case wantCore != "" && coreTitle(name) == wantCore:
-			score = 90
-		case containsWords(got, want) || containsWords(want, got):
-			score = 60
-		}
-		if score > bestScore {
-			bestScore, best = score, filepath.Join(artistFolder, entry.Name())
+		if got == want ||
+			(wantCore != "" && coreTitle(name) == wantCore) ||
+			containsWords(got, want) ||
+			containsWords(want, got) {
+			add(filepath.Join(artistFolder, entry.Name()))
 		}
 	}
+	return folders
+}
 
-	if bestScore >= 60 {
-		return best, true
+// resolveAlbumFolder returns the folder new downloads should land in: the
+// canonical one, else the closest matching folder that already exists.
+func resolveAlbumFolder(track *Track) (string, bool) {
+	folders := candidateAlbumFolders(track)
+	if len(folders) == 0 {
+		return "", false
 	}
-	return "", false
+	return folders[0], true
 }
 
 func isDir(path string) bool {
@@ -379,15 +388,12 @@ func splitTrackName(base string) (disc, number int, title string) {
 	return 0, 0, strings.TrimSpace(base)
 }
 
-// locateTrack finds an already present file for a track. It only ever looks
-// inside the track's own album folder, so it stays cheap on large libraries.
+// locateTrack finds an already present file for a track. It only looks inside
+// the folders that could hold the track's album, so it stays cheap on large
+// libraries, and it never downloads anything.
 func locateTrack(track *Track) (string, bool) {
-	folder, ok := resolveAlbumFolder(track)
-	if !ok {
-		return "", false
-	}
-	files, err := readAudioFiles(folder)
-	if err != nil || len(files) == 0 {
+	files := albumFiles(track)
+	if len(files) == 0 {
 		return "", false
 	}
 	if path, ok := matchByTitle(track, files); ok {
@@ -396,59 +402,153 @@ func locateTrack(track *Track) (string, bool) {
 	return matchByTags(track, files)
 }
 
-// matchByTitle matches a track against the file names of its album folder.
-// Scene style names ("01-yeat-lil_krazy-5b1608f7.flac") only match loosely, so
-// a loose match is trusted only when it is the only candidate and its track
-// number agrees.
-func matchByTitle(track *Track, files []audioFile) (string, bool) {
+// albumFiles lists the audio files of every candidate album folder.
+func albumFiles(track *Track) []audioFile {
+	var files []audioFile
+	for _, folder := range candidateAlbumFolders(track) {
+		list, err := readAudioFiles(folder)
+		if err != nil {
+			continue
+		}
+		files = append(files, list...)
+	}
+	return files
+}
+
+// scoredFile is a file of the album compared against a track.
+type scoredFile struct {
+	file  audioFile
+	base  int // how well the file name matches the title
+	score int // what decides between candidates: quality first
+}
+
+// rankFiles scores every file of the album against the track, best first.
+// Quality leads, so the flac you dropped in beats the mp3 static downloaded
+// even when its file name is the messier one.
+func rankFiles(track *Track, files []audioFile) []scoredFile {
 	want := normalizeText(track.Name)
 	wantCore := coreTitle(track.Name)
 
-	type candidate struct {
-		file  audioFile
-		base  int
-		score int
-	}
-
-	var candidates []candidate
+	wantVersions := versionsOf(track.Name)
+	var ranked []scoredFile
 	for _, file := range files {
-		base := titleScore(want, wantCore, file.title)
-		if base == 0 {
+		// "(live)", "(KETTAMA remix)" and friends are a different recording:
+		// never let them stand in for the version spotify asked for
+		if hasExtraVersions(versionsOf(file.title), wantVersions) {
 			continue
 		}
-		// quality outranks the track number: a flac you dropped in always
-		// beats the mp3 we downloaded, however the files are named
-		score := base*1000 + file.rank*50
+		base := titleScore(want, wantCore, file.title)
+		if base < 50 {
+			continue
+		}
+		score := file.rank*1000 + base*10
 		if file.track == track.TrackNumber {
-			score += 15
+			score += 5
 		}
 		if file.disc == track.DiscNumber {
 			score++
 		}
-		candidates = append(candidates, candidate{file: file, base: base, score: score})
+		ranked = append(ranked, scoredFile{file: file, base: base, score: score})
 	}
-	if len(candidates) == 0 {
+
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
+	return ranked
+}
+
+// matchByTitle matches a track against the file names of its album folders.
+func matchByTitle(track *Track, files []audioFile) (string, bool) {
+	ranked := keepAtTrackPosition(track, rankFiles(track, files))
+	if len(ranked) == 0 {
 		return "", false
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
-	best := candidates[0]
-
-	if best.base >= 90 {
+	best := ranked[0]
+	if best.base >= 90 || anyExact(ranked) {
 		return best.file.path, true
 	}
-
-	topCount := 0
-	for _, candidate := range candidates {
-		if candidate.base == best.base {
-			topCount++
-		}
-	}
-	if topCount == 1 && best.base >= 50 && (best.file.track == 0 || best.file.track == track.TrackNumber) {
+	// a loose match is only trusted when the album holds nothing else it
+	// could be, otherwise it waits for the tags to settle it
+	if len(ranked) == 1 {
 		logf("matched by file name only: %s", best.file.base)
 		return best.file.path, true
 	}
 	return "", false
+}
+
+// keepAtTrackPosition drops the files that sit at a different position on the
+// album, which is what separates "solo" from "solo (KETTAMA remix)". Files
+// without a number are kept, and a reissue that renumbers everything falls back
+// to the untouched ranking.
+func keepAtTrackPosition(track *Track, ranked []scoredFile) []scoredFile {
+	if track.TrackNumber == 0 {
+		return ranked
+	}
+	var atPosition []scoredFile
+	for _, candidate := range ranked {
+		if candidate.file.track == 0 || candidate.file.track == track.TrackNumber {
+			atPosition = append(atPosition, candidate)
+		}
+	}
+	if len(atPosition) == 0 {
+		return ranked
+	}
+	return atPosition
+}
+
+func anyExact(ranked []scoredFile) bool {
+	for _, candidate := range ranked {
+		if candidate.base >= 90 {
+			return true
+		}
+	}
+	return false
+}
+
+// versionMarkers are the words that turn a title into a different recording.
+var versionMarkers = []string{
+	"live", "remix", "rmx", "instrumental", "acoustic", "sped up", "slowed",
+	"demo", "cover", "karaoke", "acapella", "a cappella", "extended", "radio edit",
+}
+
+// versionsOf returns the version markers found in a title's bracketed parts.
+func versionsOf(title string) map[string]bool {
+	found := map[string]bool{}
+	for _, segment := range bracketedSegments(title) {
+		text := normalizeText(segment)
+		for _, marker := range versionMarkers {
+			if containsWords(text, marker) {
+				found[marker] = true
+			}
+		}
+	}
+	return found
+}
+
+// hasExtraVersions reports whether the file is a version the track is not,
+// which is what keeps "31. solo (KETTAMA remix).flac" out of "solo"'s way.
+func hasExtraVersions(file, track map[string]bool) bool {
+	for marker := range file {
+		if !track[marker] {
+			return true
+		}
+	}
+	return false
+}
+
+func bracketedSegments(title string) []string {
+	var segments []string
+	for {
+		open := strings.IndexAny(title, "([{")
+		if open < 0 {
+			return segments
+		}
+		end := strings.IndexAny(title[open:], ")]}")
+		if end < 0 {
+			return segments
+		}
+		segments = append(segments, title[open+1:open+end])
+		title = title[open+end+1:]
+	}
 }
 
 // titleScore rates how well a file name matches the track title.
@@ -470,7 +570,7 @@ func titleScore(want, wantCore, title string) int {
 
 // matchByTags settles the cases a file name can't: a rip that numbered its
 // files differently, or two tracks sharing a title. This is the only path that
-// reads tags while syncing, and it only runs on a couple of candidates.
+// reads tags while syncing, and it only runs when the names did not settle it.
 func matchByTags(track *Track, files []audioFile) (string, bool) {
 	wantTitle := normalizeText(track.Name)
 	isrc := strings.TrimSpace(track.ExternalIDs.ISRC)
@@ -483,13 +583,6 @@ func matchByTags(track *Track, files []audioFile) (string, bool) {
 	}
 
 	for _, file := range files {
-		if file.ext == ".mp3" {
-			if id, err := readSpotifyID(file.path); err == nil && id == track.ID {
-				consider(file)
-				continue
-			}
-		}
-
 		tags, err := probeTags(file.path)
 		if err != nil {
 			continue
@@ -504,6 +597,65 @@ func matchByTags(track *Track, files []audioFile) (string, bool) {
 		}
 	}
 	return best, best != ""
+}
+
+// --- explaining -------------------------------------------------------------
+
+// explainTrack writes down why a track resolves to a file, or why it does not.
+// This is the only place that shows the matching internals.
+func explainTrack(track *Track, out *strings.Builder) {
+	fmt.Fprintf(out, "%s - %s\n", joinArtists(track.Artists), track.Name)
+
+	folders := candidateAlbumFolders(track)
+	if len(folders) == 0 {
+		fmt.Fprintf(out, "  no folder for %q under %s\n", albumName(track), fromLibraryRoot(filepath.Join(libraryRoot(), albumArtist(track))))
+		fmt.Fprintf(out, "  -> nothing to match, the track would be downloaded\n\n")
+		return
+	}
+
+	canonical := albumFolder(track)
+	for _, folder := range folders {
+		files, _ := readAudioFiles(folder)
+		label := ""
+		if strings.EqualFold(folder, canonical) {
+			label = ", canonical"
+		}
+		fmt.Fprintf(out, "  folder  %s (%d file%s%s)\n", fromLibraryRoot(folder), len(files), plural(len(files)), label)
+	}
+
+	ranked := rankFiles(track, albumFiles(track))
+	if len(ranked) == 0 {
+		fmt.Fprintf(out, "  no file name matched %q\n", track.Name)
+	}
+	for i, candidate := range ranked {
+		if i == 5 {
+			fmt.Fprintf(out, "  ... %d more\n", len(ranked)-5)
+			break
+		}
+		fmt.Fprintf(out, "  %-6s name %3d  #%-3d %s\n", candidate.file.ext, candidate.base, candidate.file.track, candidate.file.base)
+	}
+
+	if path, ok := locateTrack(track); ok {
+		fmt.Fprintf(out, "  -> %s\n\n", fromLibraryRoot(path))
+	} else {
+		fmt.Fprintf(out, "  -> no match, the track would be downloaded\n\n")
+	}
+}
+
+// fromLibraryRoot shortens a path for display.
+func fromLibraryRoot(path string) string {
+	relative, err := filepath.Rel(libraryRoot(), path)
+	if err != nil {
+		return filepath.ToSlash(path)
+	}
+	return filepath.ToSlash(relative)
+}
+
+func plural(count int) string {
+	if count == 1 {
+		return ""
+	}
+	return "s"
 }
 
 // --- tags -------------------------------------------------------------------
@@ -558,7 +710,7 @@ func probeTags(path string) (audioTags, error) {
 		Artist:      first("artist"),
 		Album:       first("album"),
 		AlbumArtist: first("album_artist", "albumartist", "album artist"),
-		ISRC:        first("isrc"),
+		ISRC:        first("isrc", "tsrc"),
 		SpotifyID:   first("static_spotify_id", "static spotify id"),
 		Track:       leadingNumber(first("track")),
 		Disc:        leadingNumber(first("disc")),

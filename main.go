@@ -96,6 +96,9 @@ func runCLI(args []string) {
 	case "scan":
 		scanLibrary()
 
+	case "explain":
+		explainSpotify(args[1:])
+
 	case "rebuild", "rebuild-playlists":
 		rebuildPlaylists()
 
@@ -147,6 +150,7 @@ usage:
   static help                     show this help
   static sync [flags]             sync all selected playlists
   static scan                     report what the library holds
+  static explain <spotify link>   show why a track did or did not match
   static rebuild-playlists        re-point every playlist at the library
   static reset-snapshots          force every playlist to sync again
   static playlists [flags] [n...] choose playlists (numbers from the list)
@@ -169,6 +173,7 @@ examples:
   static sync
   static sync --reconnect-if-disconnected --auto-open-browser-link
   static scan
+  static explain https://open.spotify.com/album/0JGOiO34nwfUdDrD612dOp
   static rebuild-playlists
   static playlists --list
   static playlists 1 3 4

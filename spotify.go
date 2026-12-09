@@ -869,31 +869,6 @@ func writeTags(mp3Path string, track *Track, youtubeID string) error {
 	return tag.Save()
 }
 
-func readSpotifyID(path string) (string, error) {
-	tag, err := id3v2.Open(path, id3v2.Options{Parse: true, ParseFrames: []string{"TXXX"}})
-	if err != nil {
-		return "", err
-	}
-	defer tag.Close()
-
-	for _, frame := range tag.GetFrames("TXXX") {
-		var userText id3v2.UserDefinedTextFrame
-		switch typed := frame.(type) {
-		case id3v2.UserDefinedTextFrame:
-			userText = typed
-		case *id3v2.UserDefinedTextFrame:
-			userText = *typed
-		default:
-			continue
-		}
-		if userText.Description == "STATIC_SPOTIFY_ID" {
-			return userText.Value, nil
-		}
-	}
-
-	return "", errors.New("missing STATIC_SPOTIFY_ID tag")
-}
-
 func joinArtists(artists []Artist) string {
 	names := make([]string, 0, len(artists))
 	for _, artist := range artists {
