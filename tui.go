@@ -281,8 +281,7 @@ func (m tuiModel) activateMenu() (tea.Model, tea.Cmd) {
 	switch entry.action {
 	case actSync:
 		return m.startRun("syncing playlists", func() error {
-			syncPlaylists(true)
-			return nil
+			return syncPlaylists(true)
 		})
 
 	case actReset:
@@ -298,10 +297,7 @@ func (m tuiModel) activateMenu() (tea.Model, tea.Cmd) {
 		})
 
 	case actRebuild:
-		return m.startRun("rebuilding playlists", func() error {
-			rebuildPlaylists()
-			return nil
-		})
+		return m.startRun("rebuilding playlists", rebuildPlaylists)
 
 	case actPlaylists:
 		model, cmd := m.startRun("loading playlists", nil)

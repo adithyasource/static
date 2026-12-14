@@ -14,18 +14,31 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bogem/id3v2/v2"
 )
 
 const (
-	spotifyAPI   = "https://api.spotify.com/v1"
 	redirectURI  = "http://127.0.0.1:9321"
 	spotifyScope = "user-read-private user-read-email playlist-read-private"
 )
 
-var httpClient = &http.Client{Timeout: 60 * time.Second}
+var (
+	spotifyAPI = "https://api.spotify.com/v1"
+	httpClient = &http.Client{Timeout: 60 * time.Second}
+
+	// spotify limits requests over a rolling window, so requests are spaced out
+	// instead of fired as fast as the code can, and a rate limited response is
+	// waited out and retried rather than dropped on the floor.
+	requestSpacing = 250 * time.Millisecond
+	retryBaseDelay = time.Second
+	maxAPIRetries  = 5
+
+	paceMu   sync.Mutex
+	nextSlot time.Time
+)
 
 // --- spotify api types ------------------------------------------------------
 
@@ -247,57 +260,145 @@ func createAccessToken(openBrowser bool) (string, error) {
 
 // --- api helpers ------------------------------------------------------------
 
+// pace waits until the next spotify request is allowed to leave. The limit is
+// a rolling window, so spacing requests out is what keeps a long sync from
+// walking into it in the first place.
+func pace() {
+	paceMu.Lock()
+	defer paceMu.Unlock()
+	if wait := time.Until(nextSlot); wait > 0 {
+		time.Sleep(wait)
+	}
+	nextSlot = time.Now().Add(requestSpacing)
+}
+
+// retryAfterDelay reads the delay spotify asks for when it rate limits us.
+func retryAfterDelay(response *http.Response) time.Duration {
+	value := strings.TrimSpace(response.Header.Get("Retry-After"))
+	if value == "" {
+		return 0
+	}
+	seconds, err := strconv.ParseFloat(value, 64)
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	delay := time.Duration(seconds * float64(time.Second))
+	if delay > 5*time.Minute {
+		delay = 5 * time.Minute
+	}
+	return delay
+}
+
+// spotifyGet performs one api call, waiting out rate limits and retrying
+// transient failures. It only returns an error once the request has genuinely
+// failed, so callers never mistake a throttle for an empty result.
 func spotifyGet(pathOrURL string, out any) (int, error) {
 	requestURL := pathOrURL
 	if !strings.HasPrefix(requestURL, "http://") && !strings.HasPrefix(requestURL, "https://") {
 		requestURL = spotifyAPI + requestURL
 	}
 
+	for attempt := 0; ; attempt++ {
+		pace()
+		status, retryAfter, retry, err := spotifyRequest(requestURL, out)
+		if err == nil || !retry || attempt >= maxAPIRetries {
+			return status, err
+		}
+
+		delay := retryAfter
+		if delay <= 0 {
+			delay = retryBaseDelay << min(attempt, 4)
+		}
+		if status == http.StatusTooManyRequests {
+			logf("spotify rate limit reached, waiting %s before retrying", delay.Round(time.Second))
+		} else {
+			logf("spotify request failed (%v), retrying in %s", err, delay.Round(time.Second))
+		}
+		time.Sleep(delay)
+	}
+}
+
+// spotifyRequest does a single attempt. It reports whether the failure is the
+// kind that is worth retrying (a throttle, a server error or a network blip).
+func spotifyRequest(requestURL string, out any) (int, time.Duration, bool, error) {
 	req, err := http.NewRequest(http.MethodGet, requestURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.AccessToken)
 
 	response, err := httpClient.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, 0, true, err
 	}
 	defer response.Body.Close()
 
+	retryAfter := retryAfterDelay(response)
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		return response.StatusCode, err
+		return response.StatusCode, retryAfter, true, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return response.StatusCode, fmt.Errorf("spotify returned %s: %s", response.Status, tail(string(body), 2))
+		retry := response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500
+		return response.StatusCode, retryAfter, retry, fmt.Errorf("spotify returned %s: %s", response.Status, tail(string(body), 2))
 	}
 	if out != nil {
 		if err := json.Unmarshal(body, out); err != nil {
-			return response.StatusCode, err
+			return response.StatusCode, retryAfter, false, err
 		}
 	}
-	return response.StatusCode, nil
+	return response.StatusCode, retryAfter, false, nil
 }
 
 func fetchBytes(url string) ([]byte, error) {
-	response, err := httpClient.Get(url)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(retryBaseDelay << min(attempt-1, 2))
+		}
+
+		response, err := httpClient.Get(url)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(response.Body)
+		response.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+			lastErr = fmt.Errorf("http %s", response.Status)
+			continue
+		}
+		if response.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("http %s", response.Status)
+		}
+		return body, nil
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("http %s", response.Status)
-	}
-	return io.ReadAll(response.Body)
+	return nil, lastErr
 }
 
 // --- playlists --------------------------------------------------------------
 
 func getPlaylists() ([]Playlist, int, error) {
-	var page PlaylistsPage
-	status, err := spotifyGet("/me/playlists?limit=50", &page)
-	return page.Items, status, err
+	var (
+		all    []Playlist
+		status int
+	)
+	next := "/me/playlists?limit=50"
+	for next != "" {
+		var page PlaylistsPage
+		var err error
+		status, err = spotifyGet(next, &page)
+		if err != nil {
+			return all, status, err
+		}
+		all = append(all, page.Items...)
+		next = page.Next
+	}
+	return all, status, nil
 }
 
 // maybeReconnect offers to reconnect when the token has expired. It returns
@@ -419,28 +520,36 @@ func getUnsyncedPlaylists(openBrowser bool) ([]Playlist, []Playlist) {
 		return nil, nil
 	}
 
-	firstID, _ := selectedPlaylist(cfg.SelectedPlaylists[0])
-	status, err := spotifyGet("/playlists/"+firstID, nil)
+	say("checking for unsynced playlists")
+	say("")
+
+	// one paginated listing carries the snapshot id of every playlist, so a
+	// sync does not spend a request per playlist just to check them
+	listed, status, err := getPlaylists()
 	if status == http.StatusUnauthorized {
 		if !maybeReconnect(openBrowser) {
 			return nil, nil
 		}
-	} else if err != nil {
-		say("could not check playlists: %v", err)
+		listed, _, err = getPlaylists()
+	}
+	if err != nil {
+		logf("could not check playlists: %v", err)
+		say("could not check every playlist, sync aborted")
 		return nil, nil
 	}
 
-	say("checking for unsynced playlists")
-	say("")
+	byID := make(map[string]Playlist, len(listed))
+	for _, playlist := range listed {
+		byID[playlist.ID] = playlist
+	}
 
 	var unsynced []Playlist
 	var synced []Playlist
 	for i, entry := range cfg.SelectedPlaylists {
 		id, meta := selectedPlaylist(entry)
-
-		var playlist Playlist
-		if _, err := spotifyGet("/playlists/"+id, &playlist); err != nil {
-			logf("could not load playlist %s: %v", id, err)
+		playlist, ok := byID[id]
+		if !ok {
+			logf("playlist %s is no longer in your spotify library", id)
 			// don't continue with an incomplete picture, we'd delete folders
 			say("could not check every playlist, sync aborted")
 			return nil, nil
@@ -458,46 +567,46 @@ func getUnsyncedPlaylists(openBrowser bool) ([]Playlist, []Playlist) {
 	return unsynced, synced
 }
 
-func syncPlaylists(openBrowser bool) {
+func syncPlaylists(openBrowser bool) error {
 	if cfg.SyncFolder == "" {
 		say("choose a sync folder first")
-		return
+		return nil
 	}
 	if len(cfg.SelectedPlaylists) == 0 {
 		say("choose some playlists to sync first")
-		return
+		return nil
 	}
 	if _, err := exec.LookPath("yt-dlp"); err != nil {
 		say("yt-dlp was not found in your PATH, install it first (https://github.com/yt-dlp/yt-dlp)")
-		return
+		return nil
 	}
 	// yt-dlp needs ffmpeg for the mp3 conversion, and static needs ffprobe to
 	// read the tags of albums it did not download itself
 	if _, err := exec.LookPath("ffprobe"); err != nil {
 		say("ffprobe was not found in your PATH, install ffmpeg first")
-		return
+		return nil
 	}
 
 	syncFolder := expandHome(cfg.SyncFolder)
 	if err := os.MkdirAll(syncFolder, 0o755); err != nil {
 		say("could not create the sync folder: %v", err)
-		return
+		return nil
 	}
 	if err := ensureLayout(); err != nil {
 		say("could not prepare the sync folder: %v", err)
-		return
+		return nil
 	}
 	// leftovers of an interrupted download never belong in the library
 	os.RemoveAll(tempRoot())
 	if err := os.MkdirAll(tempRoot(), 0o755); err != nil {
 		say("could not prepare the sync folder: %v", err)
-		return
+		return nil
 	}
 
 	unsynced, synced := getUnsyncedPlaylists(openBrowser)
 	if unsynced == nil && synced == nil {
 		say("sync cancelled")
-		return
+		return nil
 	}
 
 	all := append(append([]Playlist{}, unsynced...), synced...)
@@ -511,9 +620,12 @@ func syncPlaylists(openBrowser bool) {
 		kept[playlistCoverName(names[playlist.ID])] = true
 	}
 
+	failed := 0
 	for _, playlist := range unsynced {
 		step("syncing:", "%s", playlist.Name)
-		syncPlaylist(playlist, names[playlist.ID])
+		if !syncPlaylist(playlist, names[playlist.ID]) {
+			failed++
+		}
 	}
 	for _, playlist := range synced {
 		name := names[playlist.ID]
@@ -525,12 +637,16 @@ func syncPlaylists(openBrowser bool) {
 		switch {
 		case total == 0:
 			// the playlist file was deleted, rebuild it from the library
-			syncPlaylist(playlist, name)
+			if !syncPlaylist(playlist, name) {
+				failed++
+			}
 		case missing > 0 && missing < total:
 			// files were replaced by hand (a flac album instead of the
 			// downloaded mp3s), so point the playlist at what is there now
 			logf("%s points at %d missing file(s), rebuilding it", playlist.Name, missing)
-			syncPlaylist(playlist, name)
+			if !syncPlaylist(playlist, name) {
+				failed++
+			}
 		}
 	}
 
@@ -538,7 +654,7 @@ func syncPlaylists(openBrowser bool) {
 	entries, err := os.ReadDir(playlistsRoot())
 	if err != nil {
 		say("could not read the playlists folder: %v", err)
-		return
+		return nil
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -551,38 +667,50 @@ func syncPlaylists(openBrowser bool) {
 		}
 	}
 
+	if failed > 0 {
+		say("sync finished with %d playlist(s) incomplete, run sync again to finish them", failed)
+		return fmt.Errorf("%d playlist(s) could not be finished", failed)
+	}
 	say("sync complete")
+	return nil
 }
 
 // rebuildPlaylists re-derives every selected playlist from the library,
 // whether or not the playlist changed on spotify. This is what to run after
 // replacing downloaded files with your own.
-func rebuildPlaylists() {
+func rebuildPlaylists() error {
 	if cfg.SyncFolder == "" {
 		say("choose a sync folder first")
-		return
+		return nil
 	}
 	if len(cfg.SelectedPlaylists) == 0 {
 		say("choose some playlists to sync first")
-		return
+		return nil
 	}
 	if err := ensureLayout(); err != nil {
 		say("could not prepare the sync folder: %v", err)
-		return
+		return nil
+	}
+
+	listed, status, err := getPlaylists()
+	if status == http.StatusUnauthorized && maybeReconnect(false) {
+		listed, _, err = getPlaylists()
+	}
+	if err != nil {
+		say("could not load playlists: %v", err)
+		return err
+	}
+	byID := make(map[string]Playlist, len(listed))
+	for _, playlist := range listed {
+		byID[playlist.ID] = playlist
 	}
 
 	var selected []Playlist
 	for _, entry := range cfg.SelectedPlaylists {
 		for id, meta := range entry {
-			var playlist Playlist
-			status, err := spotifyGet("/playlists/"+id, &playlist)
-			if status == http.StatusUnauthorized {
-				if maybeReconnect(false) {
-					status, err = spotifyGet("/playlists/"+id, &playlist)
-				}
-			}
-			if err != nil {
-				logf("could not load playlist %s: %v", id, err)
+			playlist, ok := byID[id]
+			if !ok {
+				logf("could not load playlist %s: not in your spotify library", id)
 				continue
 			}
 			if playlist.Name == "" {
@@ -594,36 +722,47 @@ func rebuildPlaylists() {
 
 	if len(selected) == 0 {
 		say("no playlist could be loaded")
-		return
+		return nil
 	}
 
 	names := playlistFileNames(selected)
+	failed := 0
 	for _, playlist := range selected {
 		step("rebuilding:", "%s", playlist.Name)
-		syncPlaylist(playlist, names[playlist.ID])
+		if !syncPlaylist(playlist, names[playlist.ID]) {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d playlist(s) could not be rebuilt", failed)
 	}
 	say("playlists rebuilt")
+	return nil
 }
 
 // syncPlaylist resolves every track into the library and rewrites the playlist
 // file from whatever it found there. It returns false when the playlist could
-// not be read completely, so the snapshot is not marked as synced.
+// not be read completely, so the snapshot is not marked as synced and the next
+// run picks it up again.
 func syncPlaylist(playlist Playlist, fileName string) bool {
 	var entries []m3u8Entry
 	missing := 0
 
 	next := "/playlists/" + playlist.ID + "/items?limit=50"
 	done := 0
-	loadFailed := false
 
 	for next != "" {
 		var page PlaylistItemsPage
 		if _, err := spotifyGet(next, &page); err != nil {
 			logf("could not load items for %s: %v", playlist.Name, err)
-			loadFailed = true
-			break
+			say("could not load the whole playlist, stopping here (it will be retried next sync)")
+			return false
 		}
 
+		// tracks already on disk are resolved right away; the rest need their
+		// full metadata (isrc, album art) before they can be downloaded, which
+		// is fetched in one batch for the whole page instead of one call per song
+		var pending []*Track
 		for _, item := range page.Items {
 			track := item.track()
 			if track == nil || track.ID == "" {
@@ -632,28 +771,56 @@ func syncPlaylist(playlist Playlist, fileName string) bool {
 				continue
 			}
 
-			path, ok := resolveTrack(track)
-			if !ok {
-				missing++
-			} else {
+			if path, ok := locateTrack(track); ok {
+				step("in library:", "%s", path)
 				entries = append(entries, m3u8Entry{
 					path:     path,
 					duration: track.DurationMs / 1000,
 					label:    joinArtists(track.Artists) + " - " + track.Name,
 				})
+				done++
+				showProgress(done, playlist.Total())
+				continue
 			}
-			done++
-			showProgress(done, playlist.Total())
+			pending = append(pending, track)
+		}
+
+		if len(pending) > 0 {
+			details, err := fetchTracks(pending)
+			if err != nil {
+				progressDone()
+				logf("could not load track details for %s: %v", playlist.Name, err)
+				say("could not load the whole playlist, stopping here (it will be retried next sync)")
+				return false
+			}
+
+			for _, track := range pending {
+				full := details[track.ID]
+				if full == nil {
+					// local or unavailable track, not something we can download
+					done++
+					showProgress(done, playlist.Total())
+					continue
+				}
+
+				path, ok := ensureTrack(full)
+				if !ok {
+					missing++
+				} else {
+					entries = append(entries, m3u8Entry{
+						path:     path,
+						duration: full.DurationMs / 1000,
+						label:    joinArtists(full.Artists) + " - " + full.Name,
+					})
+				}
+				done++
+				showProgress(done, playlist.Total())
+			}
 		}
 
 		next = page.Next
 	}
 	progressDone()
-
-	if loadFailed {
-		say("could not load the whole playlist, stopping here (it will be retried next sync)")
-		return false
-	}
 
 	if err := writePlaylistFile(playlist, fileName, entries); err != nil {
 		logf("could not write playlist %s: %v", playlist.Name, err)
@@ -679,33 +846,47 @@ func syncPlaylist(playlist Playlist, fileName string) bool {
 	return true
 }
 
-// resolveTrack returns the library path of a track, downloading it only when
-// nothing on disk already matches.
-func resolveTrack(track *Track) (string, bool) {
-	if path, ok := locateTrack(track); ok {
-		step("in library:", "%s", path)
-		return path, true
+// fetchTracks loads the full metadata of several tracks at once. The tracks
+// endpoint takes up to 50 ids per request, which keeps a long sync from sending
+// one request per song. Unavailable or local tracks come back as null and are
+// simply absent from the result.
+func fetchTracks(tracks []*Track) (map[string]*Track, error) {
+	out := make(map[string]*Track, len(tracks))
+	for start := 0; start < len(tracks); start += 50 {
+		end := min(start+50, len(tracks))
+		var ids []string
+		seen := map[string]bool{}
+		for _, track := range tracks[start:end] {
+			if track == nil || track.ID == "" || seen[track.ID] {
+				continue
+			}
+			seen[track.ID] = true
+			ids = append(ids, track.ID)
+		}
+		if len(ids) == 0 {
+			continue
+		}
+
+		var response struct {
+			Tracks []*Track `json:"tracks"`
+		}
+		if _, err := spotifyGet("/tracks?ids="+strings.Join(ids, ","), &response); err != nil {
+			return out, err
+		}
+		for _, track := range response.Tracks {
+			if track != nil && track.ID != "" {
+				out[track.ID] = track
+			}
+		}
 	}
-	return ensureTrack(track)
+	return out, nil
 }
 
 // --- songs and tagging ------------------------------------------------------
 
-func ensureTrack(playlistTrack *Track) (string, bool) {
-	songID := playlistTrack.ID
-
-	// the playlist page gives us enough to find the track on disk, but the
-	// isrc and cover only come with the full track
-	var full Track
-	status, err := spotifyGet("/tracks/"+songID, &full)
-	if err != nil {
-		if status == http.StatusBadRequest {
-			return "", false // local or unavailable track
-		}
-		logf("could not load track %s: %v", songID, err)
-		return "", false
-	}
-	track := &full
+// ensureTrack downloads a track whose full metadata was already loaded.
+func ensureTrack(track *Track) (string, bool) {
+	songID := track.ID
 
 	// download into the folder the album already lives in, even when it was
 	// renamed by hand, so an album never ends up split in two
